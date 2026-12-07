@@ -126,7 +126,7 @@ seu <- SCTransform(seu, method = sct_method, vars.to.regress = vars_to_regress,
                    variable.features.n = 2000, verbose = FALSE)
 seu <- RunPCA(seu, assay = "SCT")
 ElbowPlot(seu)
-message("Suggested PCs: ", suggest_pcs(seu), " | currently using n_pcs = ", n_pcs)
+suggest_pcs(seu)
 
 # ============================================================
 # 5. Cluster (Leiden) + UMAP
