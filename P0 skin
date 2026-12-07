@@ -1,0 +1,216 @@
+# install_packages
+# ============================================================
+
+cran_pkgs <- c("BiocManager", "remotes", "Seurat", "dplyr", "ggplot2",
+               "scales", "reticulate")
+bioc_pkgs <- c("glmGamPoi",  # much faster SCTransform
+               "MAST")       # used for FindMarkers(test.use = "MAST")
+
+install_missing <- function(pkgs, installer) {
+  missing <- setdiff(pkgs, rownames(installed.packages()))
+  if (length(missing)) installer(missing)
+}
+
+install_missing(cran_pkgs, install.packages)
+install_missing(bioc_pkgs, function(p) BiocManager::install(p, update = FALSE, ask = FALSE))
+
+# presto: fast Wilcoxon test; Seurat uses it automatically in FindAllMarkers if present
+if (!requireNamespace("presto", quietly = TRUE)) {
+  remotes::install_github("immunogenomics/presto")
+}
+
+# Python Leiden backend (needed for FindClusters(algorithm = 4))
+if (!reticulate::py_module_available("leidenalg")) {
+  reticulate::py_install("leidenalg")
+}
+
+# ============================================================
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(dplyr)
+  library(ggplot2)
+})
+
+# ---- Config ------------------------------------------------
+proj_dir <- "/Users/charlesxu/Documents/SingleCell/Neonate skin"
+data_dir <- file.path(proj_dir, "GSE181390")
+out      <- function(f) file.path(proj_dir, f)
+
+# label = file prefix
+samples <- c(P0_1 = "PD0_1", P0_2 = "PD0_2", P0_3 = "PD0_3")
+
+# QC thresholds
+min_cells    <- 3
+min_features <- 200
+nfeat_min    <- 500
+nfeat_max    <- 7500
+mt_max       <- 10
+
+# SCTransform: variables to regress.
+vars_to_regress <- c("nCount_RNA", "percent.mt", "female_genes", "male_genes")
+
+# ---- Helpers -----------------------------------------------
+to_mouse_case <- function(genes) {
+  paste0(toupper(substr(genes, 1, 1)), tolower(substring(genes, 2)))
+}
+
+suggest_pcs <- function(obj, reduction = "pca", min_drop = 0.05) {
+  pct  <- Stdev(obj, reduction = reduction)
+  pct  <- pct / sum(pct) * 100
+  cumu <- cumsum(pct)
+  co1  <- which(cumu > 90 & pct < 5)[1]               # cumulative >90% and PC <5%
+  co2  <- max(which(-diff(pct) > min_drop)) + 1       # last PC with a meaningful drop
+  min(co1, co2, na.rm = TRUE)
+}
+
+# Per-gene upper display cutoffs (genes not listed use Seurat's default)
+gene_max <- c(Pthlh = 2, Egfl6 = 2, Bdnf = 2, Lgr5 =2, 
+             Sox9 = 3, Krt24 = 3, Lgr6 = 4, Krt14 = 5)
+
+fp <- function(obj, genes, ...) {
+  FeaturePlot(obj, features = genes, pt.size = 0.5, min.cutoff = 0,
+              max.cutoff = unname(gene_max[genes]),
+              cols = c("lightgrey", "red"), ...)
+}
+
+# ============================================================
+# 1. Load, merge
+# ============================================================
+load_sample <- function(label, prefix) {
+  counts <- ReadMtx(
+    mtx      = file.path(data_dir, paste0(prefix, "_matrix.mtx")),
+    features = file.path(data_dir, paste0(prefix, "_features.tsv")),
+    cells    = file.path(data_dir, paste0(prefix, "_barcodes.tsv"))
+  )
+  CreateSeuratObject(counts, project = label,   # project -> orig.ident
+                     min.cells = min_cells, min.features = min_features)
+}
+
+objs <- Map(load_sample, names(samples), unname(samples))
+seu  <- merge(objs[[1]], y = objs[-1], add.cell.ids = names(samples))
+rm(objs); invisible(gc())
+
+# ============================================================
+# 2. QC
+# ============================================================
+seu[["percent.mt"]]    <- PercentageFeatureSet(seu, pattern = "^mt-")
+seu[["female_genes"]]  <- PercentageFeatureSet(seu, features = c("Xist", "Tsix"))
+seu[["male_genes"]]    <- PercentageFeatureSet(seu, features = c("Ddx3y", "Uty", "Kdm5d"))
+
+print(VlnPlot(seu, features = c("nCount_RNA", "nFeature_RNA", "percent.mt"),
+              group.by = "orig.ident", pt.size = 0))
+print(VlnPlot(seu, features = c("female_genes", "male_genes"),
+              group.by = "orig.ident", pt.size = 0))
+print(FeatureScatter(seu, "nCount_RNA", "percent.mt") +
+        FeatureScatter(seu, "nCount_RNA", "nFeature_RNA"))
+
+seu <- subset(seu, subset = nFeature_RNA > nfeat_min &
+                nFeature_RNA < nfeat_max & percent.mt < mt_max)
+
+# ============================================================
+# 3. Cell-cycle scoring (mouse-cased human gene lists)
+# ============================================================
+s.genes   <- to_mouse_case(cc.genes.updated.2019$s.genes)
+g2m.genes <- to_mouse_case(cc.genes.updated.2019$g2m.genes)
+
+DefaultAssay(seu) <- "RNA"
+seu <- NormalizeData(seu)
+seu <- CellCycleScoring(seu, s.features = s.genes, g2m.features = g2m.genes)
+
+# ============================================================
+# 4. SCTransform + PCA
+# ============================================================
+sct_method <- if (requireNamespace("glmGamPoi", quietly = TRUE)) "glmGamPoi" else "poisson"
+
+seu <- SCTransform(seu, method = sct_method, vars.to.regress = vars_to_regress,
+                   variable.features.n = 2000, verbose = FALSE)
+seu <- RunPCA(seu, assay = "SCT")
+ElbowPlot(seu)
+message("Suggested PCs: ", suggest_pcs(seu), " | currently using n_pcs = ", n_pcs)
+
+# ============================================================
+# 5. Cluster (Leiden) + UMAP
+# ============================================================
+
+seu <- FindNeighbors(seu, dims = 1:26, reduction = "pca")
+seu <- FindClusters(seu, resolution = 0.8, algorithm = 4)
+seu <- RunUMAP(seu, dims = 1:26, n.neighbors = 30, min.dist = 0.2, spread = 4, reduction = "pca")
+
+# Cluster colours: default ggplot hue palette, named by cluster, with one highlighted
+clusters     <- levels(Idents(seu))
+cluster_cols <- setNames(scales::hue_pal()(length(clusters)), clusters)
+cluster_cols["8"] <- "#FF00FF"
+
+print(DimPlot(seu, group.by = "seurat_clusters", label = TRUE, label.size = 8,
+              pt.size = 0.5, cols = cluster_cols) + NoLegend())
+
+# ============================================================
+# 6. Marker-gene exploration
+# ============================================================
+panels <- list(
+  c("Pthlh", "Lgr6", "Egfl6", "Bdnf"),
+  c("Lgr5", "Pth1r", "Gli1"),
+  c("Krt14", "Sox9", "Krt24"),
+  c("Vim", "Acta2", "Lef1"),
+  c("Pthlh", "Sox9", "Tgfb2", "Sema3e", "Lgr6", "Krt14"),
+  c("Gli1", "Sox9", "Ncam1", "Bdnf", "Pthlh", "Lgr6", "Tgfb2", "Tgfb3", "Sema3e"),
+  c("Sox9", "Sox10", "Krt14", "Krt10", "Mki67", "Xist", "Tsix")
+)
+for (g in panels) print(fp(seu, g))
+
+# ============================================================
+# 7. Cluster markers (all clusters)
+# ============================================================
+seu     <- PrepSCTFindMarkers(seu)     # run once per object
+markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.2, logfc.threshold = 0.5)
+
+markers %>%
+  group_by(cluster) %>%
+  slice_max(n = 20, order_by = avg_log2FC) %>%
+  write.csv(out("P0 skin marker genes.csv"), row.names = FALSE)
+
+# ============================================================
+# 8. Annotate clusters
+# ============================================================
+cluster_annotations <- c(
+  "1"  = "Papillary1",        "2"  = "Papillary2",
+  "3"  = "EpdSC",             "4"  = "DS",
+  "5"  = "pre-Adipo",         "6"  = "DP",
+  "7"  = "lowHF",             "8"  = "HFSC",
+  "9"  = "Proliferating mesenchymal",
+  "10" = "Proliferating epithelial",
+  "11" = "APM",               "12" = "Differentiating epithelial",
+  "13" = "Mast",              "14" = "Mixed mesenchyme",
+  "15" = "Macrophage",        "16" = "Pericyte",
+  "17" = "Melanocyte",        "18" = "Schwann",
+  "19" = "Endothelial",       "20" = "Muscle",
+  "21" = "Lymphocyte",        "22" = "Lympatic",
+  "23" = "Neutrophil"
+)
+
+seu$celltype <- setNames(
+  unname(cluster_annotations[as.character(seu$seurat_clusters)]),
+  colnames(seu)
+)
+
+print(DimPlot(seu, group.by = "celltype", label = TRUE, label.size = 3,
+              pt.size = 0.5) + NoLegend())
+
+# ============================================================
+# 9. Targeted DE: cluster 8 (HFSC) vs all other cells, MAST
+# ============================================================
+Idents(seu) <- "seurat_clusters"
+markers_8vall <- FindMarkers(
+  seu, ident.1 = "8", test.use = "MAST",
+  latent.vars = c("nFeature_RNA", "percent.mt"),
+  min.pct = 0.10, logfc.threshold = 0.5
+)
+
+markers_8vall %>%
+  filter(p_val_adj < 0.01, abs(avg_log2FC) > 1) %>%
+  write.csv(out("P0 markers_HFSC.csv"))
+
+# ============================================================
+# 10. Save
+# ============================================================
+saveRDS(seu, out("P0 skin.rds"))
