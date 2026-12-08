@@ -153,19 +153,18 @@ print(DimPlot(seu, group.by = "orig.ident", label = TRUE, label.size = 8,
 # 6. Marker-gene exploration (max = upper display cutoff; omit for auto)
 # ============================================================
 panels <- list(
-  list(genes = c("Pthlh", "Lgr6", "Egfl6", "Bdnf"), max = 2),
+  list(genes = c("Pthlh", "Lgr6", "Lgr5", "Egfl6", "Bdnf"), max = 2),
   list(genes = "Pth1r"),
   list(genes = c("Scd1", "Scd3", "Mgst1", "Pparg"), max = 2),
   list(genes = c("Sox10", "Plp1", "Dct"), max = 2),
   list(genes = "Gli1", max = 1.5),
   list(genes = c("Defb6", "Postn", "Krt79", "Lrig1"), max = 2),
-  list(genes = c("Krt14", "Sox9", "Krt24"), max = c(6, 3, 3))
+  list(genes = c("Krt14", "Sox9", "Krt24"), max = c(5, 3, 3))
 )
 for (p in panels) print(fp(seu, p$genes, p$max))
 
 # ============================================================
 # 7. Cluster markers (all clusters)
-# PrepSCTFindMarkers once, before any FindMarkers on the SCT assay
 # ============================================================
 seu     <- PrepSCTFindMarkers(seu)
 markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.2, logfc.threshold = 0.5)
@@ -177,7 +176,48 @@ markers %>%
   write.csv(out("Telogen skin marker genes.csv"), row.names = FALSE)
 
 # ============================================================
-# 8. Targeted DE: one cluster vs all other cells, MAST
+# 8. Cluster annotation
+# ============================================================
+cluster_annotations <- c(
+  "0"  = "proliferating 1",
+  "1"  = "EpdSC",
+  "2"  = "granular IFE",
+  "3"  = "infundibulum",
+  "4"  = "EpdSC (injured/stressed)",
+  "5"  = "HF ERV activated",
+  "6"  = "HF suprabasal",
+  "7"  = "ORS",
+  "8"  = "bulge suprabasal",
+  "9"  = "fibroblast",
+  "10" = "spinous IFE",
+  "11" = "bulge",
+  "12" = "melanocyte",
+  "13" = "myeloid dendritic cell",
+  "14" = "proliferating 2",
+  "15" = "DETC",
+  "16" = "fibroblast (reticular)",
+  "17" = "proliferating 3",
+  "18" = "endothelial",
+  "19" = "sebaceous gland",
+  "20" = "DP",
+  "21" = "Langerhans",
+  "22" = "macrophage",
+  "23" = "IsHFSC",
+  "24" = "K6+ inner bulge"
+)
+
+cluster_ids <- as.character(seu$seurat_clusters)   # change object name if needed
+celltype_label <- unname(cluster_annotations[cluster_ids])
+names(celltype_label) <- colnames(seu)
+
+seu$celltype <- celltype_label
+table(seu$seurat_clusters, seu$celltype, useNA = "ifany")  # no NA expected
+
+print(DimPlot(seu, group.by = "celltype", label = TRUE, label.size = 3,
+              pt.size = 0.5) + NoLegend())
+
+# ============================================================
+# 9. Targeted DE: one cluster vs all other cells, MAST
 # ============================================================
 Idents(seu) <- "seurat_clusters"
 markers_de <- FindMarkers(
@@ -186,10 +226,10 @@ markers_de <- FindMarkers(
   min.pct = 0.10, logfc.threshold = 0.5
 )
 # subset() (not dplyr::filter) keeps gene names as row names
-write.csv(subset(markers_de, p_val_adj < 0.01 & abs(avg_log2FC) > 1),
+write.csv(subset(markers_de, p_val_adj < 0.01 & avg_log2FC > 1),
           out(sprintf("telogen_%svall.csv", de_cluster)))
 
 # ============================================================
-# 9. Save
+# 10. Save
 # ============================================================
 saveRDS(seu, out("Merged telogen skin.rds"))
