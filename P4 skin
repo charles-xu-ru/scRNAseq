@@ -31,21 +31,6 @@ n_pcs       <- 24
 cluster_res <- 1.1
 umap_args   <- list(n.neighbors = 30, min.dist = 0.2, spread = 2)
 
-highlight_cluster <- "3"    # coloured magenta on the UMAP
-de_cluster        <- "3"    # cluster tested against all other cells
-spotlight_cluster <- "13"   # highlighted in the final UMAP
-
-# Pairwise comparisons: cluster A vs cluster B, with |log2FC| threshold
-# (adjusted p < 1e-5 for all)
-pairwise <- list(
-  list(a = "3", b = "13", lfc = 1),
-  list(a = "3", b = "2",  lfc = 1),
-  list(a = "3", b = "17", lfc = 1),
-  list(a = "3", b = "24", lfc = 1),
-  list(a = "3", b = "15", lfc = 1),
-  list(a = "9", b = "17", lfc = 2)
-)
-
 # ---- Helpers -----------------------------------------------
 to_mouse_case <- function(genes) {
   paste0(toupper(substr(genes, 1, 1)), tolower(substring(genes, 2)))
@@ -67,20 +52,6 @@ fp <- function(obj, genes, max = NA, ...) {
 }
 
 sct_method <- if (requireNamespace("glmGamPoi", quietly = TRUE)) "glmGamPoi" else "poisson"
-
-# Re-fit SCT on just two clusters, then MAST test A vs B.
-# NB: use subset()/base filtering, not dplyr::filter(), so gene names (rownames) are kept.
-pairwise_de <- function(obj, a, b, lfc = 1, padj = 1e-5) {
-  sub <- subset(obj, idents = c(a, b))
-  sub <- SCTransform(sub, method = sct_method, return.only.var.genes = FALSE,
-                     verbose = FALSE)
-  sub <- PrepSCTFindMarkers(sub)
-  res <- FindMarkers(sub, ident.1 = a, ident.2 = b, test.use = "MAST",
-                     logfc.threshold = 0, min.pct = 0.1)
-  write.csv(subset(res, p_val_adj < padj & abs(avg_log2FC) > lfc),
-            out(sprintf("markers_%sv%s.csv", a, b)))
-  invisible(res)
-}
 
 # ============================================================
 # 1. Load, merge
@@ -127,7 +98,7 @@ seu <- NormalizeData(seu)
 seu <- CellCycleScoring(seu, s.features = s.genes, g2m.features = g2m.genes)
 
 # ============================================================
-# 4. SCTransform + PCA (slow step -> checkpoint)
+# 4. SCTransform + PCA
 # ============================================================
 seu <- SCTransform(seu, method = sct_method, vars.to.regress = vars_to_regress,
                    variable.features.n = 2000, verbose = FALSE)
@@ -147,31 +118,27 @@ seu <- do.call(RunUMAP, c(list(seu, dims = 1:n_pcs, reduction = "pca"), umap_arg
 
 clusters     <- levels(Idents(seu))
 cluster_cols <- setNames(scales::hue_pal()(length(clusters)), clusters)
-cluster_cols[highlight_cluster] <- "#FF00FF"
+cluster_cols[3] <- "#FF00FF"
 
 print(DimPlot(seu, group.by = "seurat_clusters", label = TRUE, label.size = 8,
               pt.size = 0.5, cols = cluster_cols) + NoLegend())
 
 # ============================================================
-# 6. Marker-gene exploration (max = upper display cutoff; omit for auto)
+# 6. Marker-gene exploration
 # ============================================================
 panels <- list(
-  list(genes = "Lgr5"),
+  list(genes = "Pthlh"),
   list(genes = c("Lgr5", "Lgr6", "Egfl6", "Bdnf")),
   list(genes = c("Scd1", "Scd3", "Mgst1", "Pparg"), max = 2),
   list(genes = "Aldh3a1", max = 2),
   list(genes = "Krt19",   max = 4),
-  list(genes = "Gli1",    max = 2),
   list(genes = c("Sox9", "Sox10", "Krt14", "Krt10", "Mki67", "Xist", "Tsix")),
-  list(genes = c("Gli1", "Sox9", "Ncam1", "Bdnf", "Pthlh", "Lgr6",
-                 "Tgfb2", "Tgfb3", "Sema3e"), max = 2)
+  list(genes = c("Gli1", "Ncam1", "Tgfb2", "Tgfb3", "Sema3e"), max = 2)
 )
 for (p in panels) print(fp(seu, p$genes, p$max))
 
 # ============================================================
 # 7. Cluster markers (all clusters)
-# PrepSCTFindMarkers must run BEFORE any FindMarkers on the SCT assay,
-# so it is done once here and every test below uses the prepped object.
 # ============================================================
 seu     <- PrepSCTFindMarkers(seu)
 markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.2, logfc.threshold = 0.5)
@@ -186,31 +153,30 @@ write.csv(top_genes, out("top_genes.csv"), row.names = FALSE)
 # Genes missing from scale.data (non-variable genes) are dropped with a warning.
 print(DoHeatmap(subset(seu, downsample = 300),
                 features = unique(top_genes$gene)) + NoLegend())
-
 saveRDS(seu, out("P4_seu_merge.rds"))
 
 # ============================================================
-# 8. Annotate clusters (0-indexed, 35 clusters expected)
+# 8. Annotate clusters
 # ============================================================
 cluster_annotations <- c(
-  "0"  = "Epidermal stem cells",
+  "0"  = "EpdSC",
   "1"  = "HF matrix progenitors",
-  "2"  = "Outer root sheath / Bulge stem cells",
-  "3"  = "Upper bulge stem cells",
-  "4"  = "Sebaceous gland cells",
-  "5"  = "Dermal papilla / mesenchymal progenitors",
-  "6"  = "Fibroblasts (reticular)",
-  "7"  = "Spinous keratinocytes",
-  "8"  = "Inflammatory keratinocytes",
-  "9"  = "Proliferating HF progenitors",
-  "10" = "Dermal condensate / mesenchyme",
-  "11" = "Upper dermis fibroblasts",
-  "12" = "Papillary fibroblasts",
-  "13" = "IFE-HF junction zone stem cells",
-  "14" = "T cells (\u03b3\u03b4 or CD8+)",
-  "15" = "Upper isthmus/SG-adjacent stem cells",
-  "16" = "Langerhans cells / dendritic cells",
-  "17" = "Companion layer cells",
+  "2"  = "bulge",
+  "3"  = "IsHFSC",
+  "4"  = "sebaceous gland",
+  "5"  = "dermal papilla",
+  "6"  = "fibroblasts (reticular)",
+  "7"  = "spinous keratinocytes",
+  "8"  = "injured keratinocytes",
+  "9"  = "proliferating HF progenitors",
+  "10" = "dermal condensate",
+  "11" = "fibroblasts (upper dermis)",
+  "12" = "fibroblasts (papillary)",
+  "13" = "infundibulum",
+  "14" = "T cells (γδ or CD8+)",
+  "15" = "SG-adjacent HFSC",
+  "16" = "Langerhans/dendritic cells",
+  "17" = "Companion layer",
   "18" = "Mast cells",
   "19" = "CD4+ T cells / Tregs",
   "20" = "Chondrocyte-like mesenchyme",
@@ -219,14 +185,14 @@ cluster_annotations <- c(
   "23" = "Vascular smooth muscle cells / pericytes",
   "24" = "Hair germ and early hair matrix progenitors",
   "25" = "Melanocytes",
-  "26" = "Hair shaft cells",
+  "26" = "Hair shaft",
   "27" = "Neutrophils / granulocytes",
-  "28" = "Schwann cells / nerve-associated",
+  "28" = "Schwann",
   "29" = "Chondrocytes / cartilage lineage",
-  "30" = "Blood endothelial cells",
-  "31" = "Lymphatic endothelial cells",
+  "30" = "Blood endothelials",
+  "31" = "Lymphatic endothelial",
   "32" = "Smooth muscle cells",
-  "33" = "Fibroblasts (lower dermis)",
+  "33" = "fibroblasts (lower dermis)",
   "34" = "Dendritic cells / monocytes"
 )
 
@@ -244,23 +210,13 @@ print(DimPlot(seu, group.by = "celltype", label = TRUE, label.size = 3,
 # 9. Targeted DE
 # ============================================================
 Idents(seu) <- "seurat_clusters"
-
-# 9a. One cluster vs all other cells
+One cluster vs all other cells
 markers_vs_all <- FindMarkers(
-  seu, ident.1 = de_cluster, test.use = "MAST",
+  seu, ident.1 = 3, test.use = "MAST",
   latent.vars = c("nFeature_RNA", "percent.mt"),
   min.pct = 0.10, logfc.threshold = 0.5
 )
-write.csv(subset(markers_vs_all, p_val_adj < 0.01 & abs(avg_log2FC) > 1),
-          out(sprintf("P4_%svall.csv", de_cluster)))
+write.csv(subset(markers_vs_all, p_val_adj < 0.01 & avg_log2FC > 1),
+          out(sprintf("P4_IsHFSC marker.csv", de_cluster)))
 
-# 9b. Pairwise comparisons (each re-fits SCT on the two clusters; slow)
-for (cmp in pairwise) pairwise_de(seu, cmp$a, cmp$b, lfc = cmp$lfc)
-
-# ============================================================
-# 10. Spotlight one cluster, save
-# ============================================================
-print(DimPlot(seu, cells.highlight = WhichCells(seu, idents = spotlight_cluster),
-              cols.highlight = "red", sizes.highlight = 0.4) + NoLegend())
-
-saveRDS(seu, out("P4_seu_merge.rds"))   # now includes celltype labels
+saveRDS(seu, out("P4_seu_merge.rds")) 
