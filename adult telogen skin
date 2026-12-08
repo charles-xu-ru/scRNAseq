@@ -1,0 +1,195 @@
+# ============================================================
+# Telogen skin scRNA-seq: Joost 8w (GSE67602) + 9w (GSE129218) + 10x validation
+# Packages already installed: Seurat, dplyr, ggplot2, scales, MAST,
+# hdf5r (required by Read10X_h5), glmGamPoi (optional), presto (optional)
+# ============================================================
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(dplyr)
+  library(ggplot2)
+})
+
+# ---- Config ------------------------------------------------
+base_dir <- "/Users/charlesxu/Documents/SingleCell"
+proj_dir <- file.path(base_dir, "Telogen skin")
+out      <- function(f) file.path(proj_dir, f)
+
+paths <- list(
+  joost = file.path(base_dir, "8w skin", "GSE67602_expression.txt"),
+  w9    = c(mtx      = file.path(base_dir, "9w skin", "GSE129218_matrix_9w.mtx"),
+            features = file.path(base_dir, "9w skin", "GSE129218_genes_9w.tsv"),
+            cells    = file.path(base_dir, "9w skin", "GSE129218_barcodes_9w.tsv")),
+  val   = c(v1 = file.path(base_dir, "9w skin", "GSM4186891_10X_19_068_filtered_feature_bc_matrix.h5"),
+            v2 = file.path(base_dir, "9w skin", "GSM4186892_10X_19_070_filtered_feature_bc_matrix.h5"),
+            v3 = file.path(base_dir, "9w skin", "GSM4186893_10X_19_072_filtered_feature_bc_matrix.h5"))
+)
+
+# sample label -> dataset label (stored in orig.ident; sample label in $sample)
+dataset_of <- c(`8w` = "8w", `9w` = "9w",
+                v1 = "Validation", v2 = "Validation", v3 = "Validation")
+
+# QC thresholds (applied to all datasets alike)
+min_cells    <- 3
+min_features <- 200
+nfeat_min    <- 500
+nfeat_max    <- 7000
+mt_max       <- 10
+
+# SCTransform: variables to regress (cell cycle yes; sex genes not regressed here)
+vars_to_regress <- c("nCount_RNA", "percent.mt", "S.Score", "G2M.Score")
+
+# Clustering / embedding (Louvain; clusters are 0-indexed)
+n_pcs       <- 30
+cluster_res <- 0.45
+umap_args   <- list(n.neighbors = 30, min.dist = 0.5, spread = 1.6)
+
+# Cluster colours to override (all others use the default hue palette)
+highlight_cols <- c("23" = "#FF00FF", "12" = "#FF4040", "7" = "#EEEE00")
+
+de_cluster <- "23"     # cluster tested against all other cells
+
+# ---- Helpers -----------------------------------------------
+to_mouse_case <- function(genes) {
+  paste0(toupper(substr(genes, 1, 1)), tolower(substring(genes, 2)))
+}
+
+suggest_pcs <- function(obj, reduction = "pca", min_drop = 0.05) {
+  pct  <- Stdev(obj, reduction = reduction)
+  pct  <- pct / sum(pct) * 100
+  cumu <- cumsum(pct)
+  co1  <- which(cumu > 90 & pct < 5)[1]
+  co2  <- max(which(-diff(pct) > min_drop)) + 1
+  min(co1, co2, na.rm = TRUE)
+}
+
+# max can be NA (auto), one value, or one value per gene
+fp <- function(obj, genes, max = NA, ...) {
+  if (is.null(max)) max <- NA
+  FeaturePlot(obj, features = genes, pt.size = 0.5, min.cutoff = 0,
+              max.cutoff = max, cols = c("lightgrey", "red"), ...)
+}
+
+# ============================================================
+# 1. Load and merge all five samples in one step
+# ============================================================
+counts_list <- list(
+  `8w` = read.table(paths$joost, header = TRUE, row.names = 1,
+                    sep = "\t", check.names = FALSE),
+  `9w` = ReadMtx(mtx = paths$w9[["mtx"]], features = paths$w9[["features"]],
+                 cells = paths$w9[["cells"]])
+)
+for (nm in names(paths$val)) counts_list[[nm]] <- Read10X_h5(paths$val[[nm]])
+
+objs <- Map(function(counts, label) {
+  o <- CreateSeuratObject(counts, project = label,
+                          min.cells = min_cells, min.features = min_features)
+  o$sample     <- label
+  o$orig.ident <- dataset_of[[label]]
+  o
+}, counts_list, names(counts_list))
+
+seu <- merge(objs[[1]], y = objs[-1], add.cell.ids = names(objs))
+rm(counts_list, objs); invisible(gc())
+
+# ============================================================
+# 2. QC
+# ============================================================
+seu[["percent.mt"]]   <- PercentageFeatureSet(seu, pattern = "^mt-")
+seu[["female_genes"]] <- PercentageFeatureSet(seu, features = c("Xist", "Tsix"))
+seu[["male_genes"]]   <- PercentageFeatureSet(seu, features = c("Ddx3y", "Uty", "Kdm5d"))
+
+print(VlnPlot(seu, features = c("nCount_RNA", "nFeature_RNA", "percent.mt"),
+              group.by = "orig.ident", pt.size = 0))
+print(VlnPlot(seu, features = c("female_genes", "male_genes"),
+              group.by = "orig.ident", pt.size = 0))
+print(FeatureScatter(seu, "nCount_RNA", "percent.mt", group.by = "orig.ident") +
+        FeatureScatter(seu, "nCount_RNA", "nFeature_RNA", group.by = "orig.ident"))
+
+seu <- subset(seu, subset = nFeature_RNA > nfeat_min &
+                nFeature_RNA < nfeat_max & percent.mt < mt_max)
+
+# ============================================================
+# 3. Cell-cycle scoring (mouse-cased human gene lists)
+# ============================================================
+s.genes   <- to_mouse_case(cc.genes.updated.2019$s.genes)
+g2m.genes <- to_mouse_case(cc.genes.updated.2019$g2m.genes)
+
+DefaultAssay(seu) <- "RNA"
+seu <- NormalizeData(seu)
+seu <- CellCycleScoring(seu, s.features = s.genes, g2m.features = g2m.genes)
+
+# ============================================================
+# 4. SCTransform + PCA (slow step -> checkpoint)
+# ============================================================
+seu <- SCTransform(seu, method = sct_method, vars.to.regress = vars_to_regress,
+                   variable.features.n = 2000, conserve.memory = sct_conserve_memory,
+                   verbose = FALSE)
+set.seed(1001)
+seu <- RunPCA(seu, assay = "SCT", verbose = FALSE)
+saveRDS(seu, out("Telogen skin - PCA.rds"))
+
+print(ElbowPlot(seu, ndims = 50))
+message("Suggested PCs: ", suggest_pcs(seu), " | using n_pcs = ", n_pcs)
+
+# ============================================================
+# 5. Cluster (Louvain) + UMAP
+# ============================================================
+seu <- FindNeighbors(seu, dims = 1:n_pcs, reduction = "pca")
+seu <- FindClusters(seu, resolution = cluster_res)
+seu <- do.call(RunUMAP, c(list(seu, dims = 1:n_pcs, reduction = "pca"), umap_args))
+saveRDS(seu, out("Merged telogen skin.rds"))
+
+clusters     <- levels(Idents(seu))
+cluster_cols <- setNames(scales::hue_pal()(length(clusters)), clusters)
+stopifnot(all(names(highlight_cols) %in% clusters))
+cluster_cols[names(highlight_cols)] <- highlight_cols
+
+print(DimPlot(seu, group.by = "seurat_clusters", label = TRUE, label.size = 8,
+              pt.size = 0.5, cols = cluster_cols) + NoLegend())
+print(DimPlot(seu, group.by = "orig.ident", label = TRUE, label.size = 8,
+              pt.size = 0.5) + NoLegend())   # do the datasets mix?
+
+# ============================================================
+# 6. Marker-gene exploration (max = upper display cutoff; omit for auto)
+# ============================================================
+panels <- list(
+  list(genes = c("Pthlh", "Lgr6", "Egfl6", "Bdnf"), max = 2),
+  list(genes = "Pth1r"),
+  list(genes = c("Scd1", "Scd3", "Mgst1", "Pparg"), max = 2),
+  list(genes = c("Sox10", "Plp1", "Dct"), max = 2),
+  list(genes = "Gli1", max = 1.5),
+  list(genes = c("Defb6", "Postn", "Krt79", "Lrig1"), max = 2),
+  list(genes = c("Krt14", "Sox9", "Krt24"), max = c(6, 3, 3))
+)
+for (p in panels) print(fp(seu, p$genes, p$max))
+
+# ============================================================
+# 7. Cluster markers (all clusters)
+# PrepSCTFindMarkers once, before any FindMarkers on the SCT assay
+# ============================================================
+seu     <- PrepSCTFindMarkers(seu)
+markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.2, logfc.threshold = 0.5)
+print(head(markers))
+
+markers %>%
+  group_by(cluster) %>%
+  slice_max(n = 20, order_by = avg_log2FC) %>%
+  write.csv(out("Telogen skin marker genes.csv"), row.names = FALSE)
+
+# ============================================================
+# 8. Targeted DE: one cluster vs all other cells, MAST
+# ============================================================
+Idents(seu) <- "seurat_clusters"
+markers_de <- FindMarkers(
+  seu, ident.1 = de_cluster, test.use = "MAST",
+  latent.vars = c("nFeature_RNA", "percent.mt"),
+  min.pct = 0.10, logfc.threshold = 0.5
+)
+# subset() (not dplyr::filter) keeps gene names as row names
+write.csv(subset(markers_de, p_val_adj < 0.01 & abs(avg_log2FC) > 1),
+          out(sprintf("telogen_%svall.csv", de_cluster)))
+
+# ============================================================
+# 9. Save
+# ============================================================
+saveRDS(seu, out("Merged telogen skin.rds"))
