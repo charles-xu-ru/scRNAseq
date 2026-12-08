@@ -42,7 +42,8 @@ nfeat_max    <- 7500
 mt_max       <- 10
 
 # SCTransform: variables to regress.
-vars_to_regress <- c("nCount_RNA", "percent.mt", "female_genes", "male_genes")
+vars_to_regress <- c("nCount_RNA", "percent.mt", "S.Score", "G2M.Score",
+                     "female_genes", "male_genes")
 
 # ---- Helpers -----------------------------------------------
 to_mouse_case <- function(genes) {
@@ -116,9 +117,12 @@ seu <- CellCycleScoring(seu, s.features = s.genes, g2m.features = g2m.genes)
 # 4. SCTransform + PCA
 # ============================================================
 sct_method <- if (requireNamespace("glmGamPoi", quietly = TRUE)) "glmGamPoi" else "poisson"
+sct_method <- "poisson"
 
-seu <- SCTransform(seu, method = sct_method, vars.to.regress = vars_to_regress,
-                   variable.features.n = 2000, verbose = FALSE)
+#SCTransform for normalization and regress out RNA count, mt percentage, cell cycle genes, and sex associated genes
+seu <- SCTransform(seu, method = sct_method, vars.to.regress = vars_to_regress, 
+                         variable.features.n = 2000, conserve.memory = TRUE, verbose = FALSE)
+
 seu <- RunPCA(seu, assay = "SCT")
 ElbowPlot(seu)
 suggest_pcs(seu)
@@ -128,13 +132,13 @@ suggest_pcs(seu)
 # ============================================================
 
 seu <- FindNeighbors(seu, dims = 1:26, reduction = "pca")
-seu <- FindClusters(seu, resolution = 0.7)
-seu <- RunUMAP(seu, dims = 1:26, n.neighbors = 30, min.dist = 0.2, spread = 1.5, reduction = "pca")
+seu <- FindClusters(seu, resolution = 0.6)
+seu <- RunUMAP(seu, dims = 1:26, n.neighbors = 26, min.dist = 0.2, spread = 3, reduction = "pca")
 
 # Cluster colours: default ggplot hue palette, named by cluster, with one highlighted
 clusters     <- levels(Idents(seu))
 cluster_cols <- setNames(scales::hue_pal()(length(clusters)), clusters)
-cluster_cols["9"] <- "#FF00FF"
+cluster_cols["3"] <- "#FF00FF"
 
 print(DimPlot(seu, group.by = "seurat_clusters", label = TRUE, label.size = 8,
               pt.size = 0.5, cols = cluster_cols) + NoLegend())
@@ -145,11 +149,10 @@ print(DimPlot(seu, group.by = "seurat_clusters", label = TRUE, label.size = 8,
 panels <- list(
   c("Pthlh", "Lgr6", "Egfl6", "Bdnf"),
   c("Lgr5", "Pth1r", "Gli1"),
-  c("Krt14", "Sox9", "Krt24"),
+  c("Krt14", "Sox9", "Krt24", "Cdh1"),
   c("Vim", "Acta2", "Lef1"),
-  c("Pthlh", "Sox9", "Tgfb2", "Sema3e", "Lgr6", "Krt14"),
-  c("Gli1", "Sox9", "Ncam1", "Bdnf", "Pthlh", "Lgr6", "Tgfb2", "Tgfb3", "Sema3e"),
-  c("Sox9", "Sox10", "Krt14", "Krt10", "Mki67", "Xist", "Tsix")
+  c("Tgfb2", "Sema3e"),
+  c("Sox10", "Krt10", "Mki67", "Xist", "Tsix")
 )
 for (g in panels) print(fp(seu, g))
 
@@ -167,19 +170,30 @@ markers %>%
 # ============================================================
 # 8. Annotate clusters
 # ============================================================
+
 cluster_annotations <- c(
-  "0"  = "Papillary",                    "1"  = "Reticular",             
-  "2"  = "EpdSC",                        "3"  = "Lgr5+ Fibroblast",       
-  "4"  = "Dermal Papilla",               "5"  = "Fibroblast",
-  "6"  = "Basal_IFE/Infundibulum",       "7"  = "Proliferating mesenchymal",     
-  "8"  = "Proliferating epithelial",     "9"  = "HFSC",
-  "10" = "Differentiating epithelial",   "11" = "Mast",
-  "12" = "Mixed",                        "13" = "pre-Adipo",
-  "14" = "Macrophage",                   "15" = "Pericyte/VSMC",
-  "16" = "Melanocyte",                   "17" = "Schwann",
-  "18" = "Endothelial",                  "19" = "Muscle",
-  "20" = "Mesenchyme",                   "21" = "Lymphocyte",
-  "22" = "Lymphatic",                    "23" = "Neutrophil"
+  "0"  = "EpdSC",
+  "1"  = "Lgr5+Fibroblast",
+  "2"  = "Papillary",
+  "3"  = "HFSC",
+  "4"  = "pre-Adipo",
+  "5"  = "Reticular",
+  "6"  = "DP",
+  "7"  = "Proliferating",
+  "8"  = "specialized mesenchyme",
+  "9"  = "Suprabasal epithelial",
+  "10" = "Mix",
+  "11" = "Differentiating epithelial",
+  "12" = "Mast",
+  "13" = "Macrophage",
+  "14" = "Pericyte/VSMC",
+  "15" = "Melanocyte",
+  "16" = "Endothelial",
+  "17" = "Muscle",
+  "18" = "Schwann",
+  "19" = "Lymphocyte",
+  "20" = "Lymphatic",
+  "21" = "Neutrophil"
 )
 
 seu$celltype <- setNames(
@@ -191,18 +205,17 @@ print(DimPlot(seu, group.by = "celltype", label = TRUE, label.size = 3,
               pt.size = 0.5) + NoLegend())
 
 # ============================================================
-# 9. Targeted DE: cluster 9 (HFSC) vs all other cells, MAST
+# 9. Targeted DE: cluster 3 (HFSC) vs all other cells, MAST
 # ============================================================
 Idents(seu) <- "seurat_clusters"
-markers_9vall <- FindMarkers(
-  seu, ident.1 = "9", test.use = "MAST",
+markers_3vall <- FindMarkers(
+  seu, ident.1 = "3", test.use = "MAST",
   latent.vars = c("nFeature_RNA", "percent.mt"),
   min.pct = 0.10, logfc.threshold = 0.5
 )
 
-markers_9vall %>%
-  filter(p_val_adj < 0.01, abs(avg_log2FC) > 1) %>%
-  write.csv(out("P0 markers_HFSC.csv"))
+write.csv(subset(markers_3vall, p_val_adj < 0.01 & avg_log2FC > 1),
+          out("P0 markers_HFSC.csv"))
 
 # ============================================================
 # 10. Save
