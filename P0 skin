@@ -19,11 +19,6 @@ if (!requireNamespace("presto", quietly = TRUE)) {
   remotes::install_github("immunogenomics/presto")
 }
 
-# Python Leiden backend (needed for FindClusters(algorithm = 4))
-if (!reticulate::py_module_available("leidenalg")) {
-  reticulate::py_install("leidenalg")
-}
-
 # ============================================================
 suppressPackageStartupMessages({
   library(Seurat)
@@ -65,7 +60,7 @@ suggest_pcs <- function(obj, reduction = "pca", min_drop = 0.05) {
 
 # Per-gene upper display cutoffs (genes not listed use Seurat's default)
 gene_max <- c(Pthlh = 2, Egfl6 = 2, Bdnf = 2, Lgr5 =2, 
-             Sox9 = 3, Krt24 = 3, Lgr6 = 4, Krt14 = 5)
+             Sox9 = 3, Krt24 = 3, Lgr6 = 2, Krt14 = 5)
 
 fp <- function(obj, genes, ...) {
   FeaturePlot(obj, features = genes, pt.size = 0.5, min.cutoff = 0,
@@ -129,17 +124,17 @@ ElbowPlot(seu)
 suggest_pcs(seu)
 
 # ============================================================
-# 5. Cluster (Leiden) + UMAP
+# 5. Cluster + UMAP
 # ============================================================
 
 seu <- FindNeighbors(seu, dims = 1:26, reduction = "pca")
-seu <- FindClusters(seu, resolution = 0.8, algorithm = 4)
-seu <- RunUMAP(seu, dims = 1:26, n.neighbors = 30, min.dist = 0.2, spread = 4, reduction = "pca")
+seu <- FindClusters(seu, resolution = 0.7)
+seu <- RunUMAP(seu, dims = 1:26, n.neighbors = 30, min.dist = 0.2, spread = 1.5, reduction = "pca")
 
 # Cluster colours: default ggplot hue palette, named by cluster, with one highlighted
 clusters     <- levels(Idents(seu))
 cluster_cols <- setNames(scales::hue_pal()(length(clusters)), clusters)
-cluster_cols["8"] <- "#FF00FF"
+cluster_cols["9"] <- "#FF00FF"
 
 print(DimPlot(seu, group.by = "seurat_clusters", label = TRUE, label.size = 8,
               pt.size = 0.5, cols = cluster_cols) + NoLegend())
@@ -161,7 +156,7 @@ for (g in panels) print(fp(seu, g))
 # ============================================================
 # 7. Cluster markers (all clusters)
 # ============================================================
-seu     <- PrepSCTFindMarkers(seu)     # run once per object
+seu     <- PrepSCTFindMarkers(seu)
 markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.2, logfc.threshold = 0.5)
 
 markers %>%
@@ -173,19 +168,18 @@ markers %>%
 # 8. Annotate clusters
 # ============================================================
 cluster_annotations <- c(
-  "1"  = "Papillary1",        "2"  = "Papillary2",
-  "3"  = "EpdSC",             "4"  = "DS",
-  "5"  = "pre-Adipo",         "6"  = "DP",
-  "7"  = "lowHF",             "8"  = "HFSC",
-  "9"  = "Proliferating mesenchymal",
-  "10" = "Proliferating epithelial",
-  "11" = "APM",               "12" = "Differentiating epithelial",
-  "13" = "Mast",              "14" = "Mixed mesenchyme",
-  "15" = "Macrophage",        "16" = "Pericyte",
-  "17" = "Melanocyte",        "18" = "Schwann",
-  "19" = "Endothelial",       "20" = "Muscle",
-  "21" = "Lymphocyte",        "22" = "Lympatic",
-  "23" = "Neutrophil"
+  "0"  = "Papillary",                    "1"  = "Reticular",             
+  "2"  = "EpdSC",                        "3"  = "Lgr5+ Fibroblast",       
+  "4"  = "Dermal Papilla",               "5"  = "Fibroblast",
+  "6"  = "Basal_IFE/Infundibulum",       "7"  = "Proliferating mesenchymal",     
+  "8"  = "Proliferating epithelial",     "9"  = "HFSC",
+  "10" = "Differentiating epithelial",   "11" = "Mast",
+  "12" = "Mixed",                        "13" = "pre-Adipo",
+  "14" = "Macrophage",                   "15" = "Pericyte/VSMC",
+  "16" = "Melanocyte",                   "17" = "Schwann",
+  "18" = "Endothelial",                  "19" = "Muscle",
+  "20" = "Mesenchyme",                   "21" = "Lymphocyte",
+  "22" = "Lymphatic",                    "23" = "Neutrophil"
 )
 
 seu$celltype <- setNames(
@@ -197,16 +191,16 @@ print(DimPlot(seu, group.by = "celltype", label = TRUE, label.size = 3,
               pt.size = 0.5) + NoLegend())
 
 # ============================================================
-# 9. Targeted DE: cluster 8 (HFSC) vs all other cells, MAST
+# 9. Targeted DE: cluster 9 (HFSC) vs all other cells, MAST
 # ============================================================
 Idents(seu) <- "seurat_clusters"
-markers_8vall <- FindMarkers(
-  seu, ident.1 = "8", test.use = "MAST",
+markers_9vall <- FindMarkers(
+  seu, ident.1 = "9", test.use = "MAST",
   latent.vars = c("nFeature_RNA", "percent.mt"),
   min.pct = 0.10, logfc.threshold = 0.5
 )
 
-markers_8vall %>%
+markers_9vall %>%
   filter(p_val_adj < 0.01, abs(avg_log2FC) > 1) %>%
   write.csv(out("P0 markers_HFSC.csv"))
 
