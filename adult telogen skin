@@ -119,10 +119,10 @@ seu <- NormalizeData(seu)
 seu <- CellCycleScoring(seu, s.features = s.genes, g2m.features = g2m.genes)
 
 # ============================================================
-# 4. SCTransform + PCA (slow step -> checkpoint)
+# 4. SCTransform + PCA
 # ============================================================
-seu <- SCTransform(seu, method = sct_method, vars.to.regress = vars_to_regress,
-                   variable.features.n = 2000, conserve.memory = sct_conserve_memory,
+seu <- SCTransform(seu, vars.to.regress = vars_to_regress,
+                   variable.features.n = 2000, 
                    verbose = FALSE)
 set.seed(1001)
 seu <- RunPCA(seu, assay = "SCT", verbose = FALSE)
