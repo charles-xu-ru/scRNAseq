@@ -1,0 +1,247 @@
+# ============================================================
+# DRG scRNA-seq, full pipeline (E11.5, E15.5, P0, P5, Adult)
+#   1. Load the five age groups from CSV (GSE139088, from Nikhil Sharma) and merge
+#   2. QC, cell-cycle scoring, SCTransform, PCA
+#   3. Louvain clustering + UMAP
+#   4. Age subsets and cross-age gene plots
+#   5. Cluster markers
+#
+# Packages assumed installed: Seurat, dplyr, ggplot2, patchwork, scales
+# ============================================================
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(dplyr)
+  library(ggplot2)
+  library(patchwork)
+})
+
+# ---- Config ------------------------------------------------
+proj_dir  <- "/Users/charlesxu/Documents/SingleCell/DRG"
+proj_file <- function(f) file.path(proj_dir, f)
+
+gene_file <- "gene_names_all.csv"       # gene symbols in column 2, shared by all ages
+
+# label (stored in orig.ident) -> expression file + cell-type label file
+# meta = NA -> object is created without cell-type metadata
+ages <- list(
+  E115  = c(expr = "df_E115_final_adjusted.csv",  meta = NA),
+  E155  = c(expr = "df_E155_final_adjusted.csv",  meta = "E155_cell_identities_adjusted.csv"),
+  p0    = c(expr = "df_P0_final_adjusted.csv",    meta = "Post0_cell_identities_adjusted.csv"),
+  p5    = c(expr = "df_P5_final_adjusted.csv",    meta = "Post5_cell_identities_adjusted.csv"),
+  Adult = c(expr = "df_Adult_final_adjusted.csv", meta = "Adult_cell_identities_adjusted.csv")
+)
+
+# QC thresholds
+min_cells    <- 3
+min_features <- 200
+nfeat_min    <- 500
+nfeat_max    <- 7500
+mt_max       <- 15
+
+# SCTransform: variables to regress (cell cycle is scored but NOT regressed here)
+vars_to_regress <- c("nCount_RNA", "percent.mt", "female_genes", "male_genes")
+
+# Louvain clustering / embedding (clusters are 0-indexed)
+n_pcs       <- 25
+cluster_res <- 0.4
+umap_args   <- list(n.neighbors = 30, min.dist = 0.25, spread = 1)
+
+# orig.ident values grouped by age (for the cross-age comparisons)
+age_groups <- list(
+  embryo  = c("E115", "E155"),
+  neonate = c("p0", "p5"),
+  adult   = "Adult"
+)
+
+# Shared UMAP plotting window for the age plots.
+# NULL = set automatically from the final embedding; or give e.g. c(-11, 16)
+umap_xlim <- NULL
+umap_ylim <- NULL
+
+# Genes compared across ages, with the upper colour limit for each
+age_limits <- c(Pth1r = 2, Nefh = 5, Slc17a7 = 3, Slc17a8 = 3, Piezo2 = 7)
+
+# ---- Helpers -----------------------------------------------
+to_mouse_case <- function(genes) {
+  paste0(toupper(substr(genes, 1, 1)), tolower(substring(genes, 2)))
+}
+
+suggest_pcs <- function(obj, reduction = "pca", min_drop = 0.05) {
+  pct  <- Stdev(obj, reduction = reduction)
+  pct  <- pct / sum(pct) * 100
+  cumu <- cumsum(pct)
+  co1  <- which(cumu > 90 & pct < 5)[1]
+  co2  <- max(which(-diff(pct) > min_drop)) + 1
+  min(co1, co2, na.rm = TRUE)
+}
+
+fp <- function(obj, genes, max = NA, ...) {
+  FeaturePlot(obj, features = genes, pt.size = 0.5, min.cutoff = 0,
+              max.cutoff = max, cols = c("lightgrey", "red"), ...)
+}
+
+plot_composition <- function(obj) {
+  comp <- as.data.frame(table(Cluster = obj$seurat_clusters, CellType = obj$cell_type))
+  ggplot(comp, aes(x = Cluster, y = Freq, fill = CellType)) +
+    geom_bar(stat = "identity", position = "fill") +
+    ylab("Proportion") +
+    theme_classic()
+}
+
+dim_lim <- function(obj) {
+  DimPlot(obj, group.by = "seurat_clusters", pt.size = 0.5) + NoLegend() +
+    coord_cartesian(xlim = umap_xlim, ylim = umap_ylim)
+}
+
+# Same gene, one panel per age group, shared colour scale clamped at `upper`
+compare_ages <- function(objs, gene, upper) {
+  plots <- Map(function(obj, nm) {
+    FeaturePlot(obj, features = gene, pt.size = 0.5, order = TRUE) +
+      scale_color_gradientn(colors = c("lightgrey", "red"), limits = c(0, upper),
+                            oob = scales::squish) +
+      coord_cartesian(xlim = umap_xlim, ylim = umap_ylim) +
+      ggtitle(paste(gene, "-", nm))
+  }, objs, names(objs))
+  wrap_plots(plots) + plot_layout(guides = "collect")
+}
+
+# ============================================================
+# 1. Load the five age groups and merge
+# ============================================================
+# Fail early if any input file is missing
+all_files <- c(gene_file, as.character(na.omit(unlist(ages))))   # NA = no file expected
+missing   <- all_files[!file.exists(proj_file(all_files))]
+if (length(missing)) stop("Missing input files: ", paste(missing, collapse = ", "))
+
+gene_names <- read.csv(proj_file(gene_file), header = TRUE)[, 2]
+
+load_age <- function(label, expr_file, meta_file) {
+  expr <- read.csv(proj_file(expr_file), header = FALSE)
+  stopifnot(length(gene_names) == nrow(expr))
+  rownames(expr) <- gene_names
+
+  cell_ids       <- paste0("Cell_", seq_len(ncol(expr)))
+  colnames(expr) <- cell_ids
+
+  # Cell-type labels are optional: meta_file = NA -> object is created without metadata
+  meta <- NULL
+  if (!is.na(meta_file)) {
+    # unlist() works whether the label file is one row or one column
+    cell_type <- unlist(read.csv(proj_file(meta_file), header = FALSE), use.names = FALSE)
+    stopifnot(length(cell_type) == ncol(expr))
+    meta <- data.frame(cell_type = cell_type, row.names = cell_ids)
+  }
+
+  # SCTransform expects raw integer UMI counts; the file names say "adjusted"
+  chk <- unlist(expr[seq_len(min(200, nrow(expr))), seq_len(min(200, ncol(expr)))])
+  if (!all(chk == round(chk))) {
+    warning(label, ": expression values are not integers. Are these raw counts?")
+  }
+
+  obj <- CreateSeuratObject(counts = expr, meta.data = meta, project = label,
+                            min.cells = min_cells, min.features = min_features)
+  obj$orig.ident <- label
+  obj
+}
+
+objs <- Map(function(label, f) load_age(label, f[["expr"]], f[["meta"]]),
+            names(ages), ages)
+
+# add.cell.ids is required: every dataset uses Cell_1, Cell_2, ... as barcodes
+seu <- merge(objs[[1]], y = objs[-1], add.cell.ids = names(objs))
+rm(objs); invisible(gc())
+
+# ============================================================
+# 2. QC, cell-cycle scoring, SCTransform, PCA
+# ============================================================
+seu[["percent.mt"]]   <- PercentageFeatureSet(seu, pattern = "^mt-")
+seu[["female_genes"]] <- PercentageFeatureSet(seu, features = c("Xist", "Tsix"))
+seu[["male_genes"]]   <- PercentageFeatureSet(seu, features = c("Ddx3y", "Uty", "Kdm5d"))
+
+print(VlnPlot(seu, features = c("female_genes", "male_genes"),
+              group.by = "orig.ident", pt.size = 0))
+print(VlnPlot(seu, features = c("nCount_RNA", "nFeature_RNA", "percent.mt"),
+              group.by = "orig.ident", pt.size = 0))
+print(FeatureScatter(seu, "nCount_RNA", "percent.mt", group.by = "orig.ident") +
+        FeatureScatter(seu, "nCount_RNA", "nFeature_RNA", group.by = "orig.ident"))
+
+seu <- subset(seu, subset = nFeature_RNA > nfeat_min &
+                nFeature_RNA < nfeat_max & percent.mt < mt_max)
+
+s.genes   <- to_mouse_case(cc.genes.updated.2019$s.genes)
+g2m.genes <- to_mouse_case(cc.genes.updated.2019$g2m.genes)
+
+DefaultAssay(seu) <- "RNA"
+seu <- NormalizeData(seu)
+seu <- CellCycleScoring(seu, s.features = s.genes, g2m.features = g2m.genes)
+
+seu <- SCTransform(seu, vars.to.regress = vars_to_regress,
+                   variable.features.n = 2000, verbose = FALSE)
+seu <- RunPCA(seu, assay = "SCT", verbose = FALSE)
+saveRDS(seu, proj_file("DRG - PCA.rds"))
+
+print(ElbowPlot(seu, ndims = 50))
+message("Suggested PCs: ", suggest_pcs(seu), " | using n_pcs = ", n_pcs)
+
+# ============================================================
+# 3. Louvain clustering + UMAP
+# ============================================================
+seu <- FindNeighbors(seu, dims = 1:n_pcs, reduction = "pca")
+seu <- FindClusters(seu, resolution = cluster_res)
+seu <- do.call(RunUMAP, c(list(seu, dims = 1:n_pcs, reduction = "pca"), umap_args))
+print(table(Idents(seu)))
+
+# Plotting window: automatic from the embedding unless set in the config
+emb <- Embeddings(seu, "umap")
+pad <- function(r) r + c(-1, 1) * 0.05 * diff(r)
+if (is.null(umap_xlim)) umap_xlim <- pad(range(emb[, 1]))
+if (is.null(umap_ylim)) umap_ylim <- pad(range(emb[, 2]))
+n_out <- sum(emb[, 1] < umap_xlim[1] | emb[, 1] > umap_xlim[2] |
+               emb[, 2] < umap_ylim[1] | emb[, 2] > umap_ylim[2])
+if (n_out > 0) warning(n_out, " cells fall outside the UMAP plotting window and will be cropped.")
+
+print(DimPlot(seu, group.by = "seurat_clusters", label = TRUE, label.size = 8,
+              pt.size = 0.5) + NoLegend())
+print(fp(seu, "Pth1r", max = 2))
+print(fp(seu, c("Nefh", "Pth1r"), max = 2))
+print(fp(seu, "Slc17a7", max = 10))
+print(plot_composition(seu))                     # clusters vs provided labels (E115 has none)
+
+saveRDS(seu, proj_file("DRG - clustered.rds"))
+
+# ============================================================
+# 4. Age subsets and cross-age gene plots
+# ============================================================
+age_objs <- lapply(age_groups, function(ids) {
+  subset(seu, cells = colnames(seu)[seu$orig.ident %in% ids])
+})
+
+# Clusters on the same UMAP window: all cells, then each age group
+print(dim_lim(seu))
+for (obj in age_objs) print(dim_lim(obj))
+
+# Gene expression across ages (shared colour scale)
+for (g in names(age_limits)) print(compare_ages(age_objs, g, age_limits[[g]]))
+
+# Extra views
+print(fp(seu, c("Pth1r", "Slc17a7"), max = 3))
+print(fp(seu, "Nefh",  max = 5,  order = TRUE))
+print(fp(seu, "Piezo2", max = 20, order = TRUE))
+print(fp(age_objs$adult, c("Calca", "Trpm8", "Sst"), max = 2, order = TRUE))
+
+# ============================================================
+# 5. Cluster markers (all clusters)
+# ============================================================
+seu     <- PrepSCTFindMarkers(seu)
+markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.2, logfc.threshold = 0.5)
+print(head(markers))
+
+markers %>%
+  group_by(cluster) %>%
+  slice_max(n = 20, order_by = avg_log2FC) %>%
+  write.csv(proj_file("DRG marker genes.csv"), row.names = FALSE)
+
+# ============================================================
+# 6. Save final object
+# ============================================================
+saveRDS(seu, proj_file("DRG.rds"))
